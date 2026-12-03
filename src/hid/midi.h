@@ -6,9 +6,11 @@
 #include <stdlib.h>
 #include <algorithm>
 #include <cstring>
+#include <stm32h7xx.h>
 #include "per/uart.h"
 #include "util/ringbuffer.h"
 #include "util/FIFO.h"
+#include "util/scopedirqblocker.h"
 #include "hid/midi_parser.h"
 #include "hid/usb_midi.h"
 #include "sys/dma.h"
@@ -104,6 +106,15 @@ class MidiUartTransport
         }
 
         uart_.Init(uart_config);
+
+        // TX goes through the UART hardware FIFO instead of DMA: the DMA
+        // scheduler in uart.cpp is shared by all UARTs and RX listen mode
+        // keeps it busy forever, so DMA TX never starts
+        instance_ = getInstance(config.periph);
+        tx_head_  = 0;
+        tx_tail_  = 0;
+        if(instance_)
+            enableFifo();
     }
 
     /** @brief Start the UART peripheral in listening mode.
@@ -124,8 +135,31 @@ class MidiUartTransport
     /** @brief This is a no-op for UART transport - Rx is via DMA callback with circular buffer */
     inline void FlushRx() {}
 
-    /** @brief sends the buffer of bytes out of the UART peripheral using DMA (non-blocking) */
-    inline void Tx(uint8_t* buff, size_t size) { DmaTx(buff, size); }
+    /** @brief Queues bytes for transmission (non-blocking)
+     *  @details Bytes go to a software ring and are moved to the UART hardware
+     *           FIFO as space is available. Call ProcessTx() regularly so the
+     *           ring keeps draining. Bytes are dropped if the ring is full.
+     */
+    inline void Tx(uint8_t* buff, size_t size)
+    {
+        ScopedIrqBlocker block;
+        for(size_t i = 0; i < size; i++)
+        {
+            const size_t next = (tx_head_ + 1) % kTxRingSize;
+            if(next == tx_tail_)
+                break; // Ring full
+            tx_ring_[tx_head_] = buff[i];
+            tx_head_           = next;
+        }
+        pumpTx();
+    }
+
+    /** @brief Moves pending bytes to the UART hardware FIFO, never blocks */
+    inline void ProcessTx()
+    {
+        ScopedIrqBlocker block;
+        pumpTx();
+    }
 
     /** @brief sends the buffer of bytes out of the UART peripheral using DMA (non-blocking)
      *  @details Copies message to internal buffer to ensure DMA safety, then initiates DMA transfer.
@@ -179,6 +213,52 @@ class MidiUartTransport
 
     // DMA-safe buffer for transmission (MIDI messages are max 3 bytes)
     uint8_t tx_dma_buffer_[4];
+
+    // Software TX ring, drained into the UART hardware FIFO
+    static constexpr size_t kTxRingSize = 128;
+    USART_TypeDef*          instance_   = nullptr;
+    uint8_t                 tx_ring_[kTxRingSize];
+    volatile size_t         tx_head_ = 0;
+    volatile size_t         tx_tail_ = 0;
+
+    // Caller must block IRQs
+    inline void pumpTx()
+    {
+        if(!instance_)
+            return;
+        // A HAL re-init after a UART error clears FIFOEN
+        if(!(instance_->CR1 & USART_CR1_FIFOEN))
+            enableFifo();
+        while(tx_tail_ != tx_head_ && (instance_->ISR & USART_ISR_TXE_TXFNF))
+        {
+            instance_->TDR = tx_ring_[tx_tail_];
+            tx_tail_       = (tx_tail_ + 1) % kTxRingSize;
+        }
+    }
+
+    inline void enableFifo()
+    {
+        // FIFOEN can only be written while the UART is disabled
+        instance_->CR1 &= ~USART_CR1_UE;
+        instance_->CR1 |= USART_CR1_FIFOEN;
+        instance_->CR1 |= USART_CR1_UE;
+    }
+
+    static USART_TypeDef* getInstance(UartHandler::Config::Peripheral periph)
+    {
+        switch(periph)
+        {
+            case UartHandler::Config::Peripheral::USART_1: return USART1;
+            case UartHandler::Config::Peripheral::USART_2: return USART2;
+            case UartHandler::Config::Peripheral::USART_3: return USART3;
+            case UartHandler::Config::Peripheral::UART_4: return UART4;
+            case UartHandler::Config::Peripheral::UART_5: return UART5;
+            case UartHandler::Config::Peripheral::USART_6: return USART6;
+            case UartHandler::Config::Peripheral::UART_7: return UART7;
+            case UartHandler::Config::Peripheral::UART_8: return UART8;
+            default: return nullptr; // LPUART1 not supported here
+        }
+    }
 
     /** Static callback for Uart MIDI that occurs when
          *  new data is available from the peripheral.
@@ -338,6 +418,10 @@ class MidiHandler
     {
         transport_.Tx(cable_num, bytes, size);
     }
+
+    /** Moves pending output bytes out of the transport (UART: into the
+     *  hardware FIFO). Non-blocking, call it regularly */
+    void ProcessTx() { transport_.ProcessTx(); }
 
     /** Feed in bytes to parser state machine from an external source.
         Populates internal FIFO queue with MIDI Messages.
